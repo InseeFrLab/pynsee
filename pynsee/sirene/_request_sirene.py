@@ -1,8 +1,10 @@
 # Copyright : INSEE, 2021
 
 import pandas as pd
+from requests import HTTPError
 import math
 from functools import lru_cache
+from urllib.parse import quote
 
 from pynsee.utils.requests_session import PynseeAPISession
 from pynsee.sirene._make_dataframe import _make_dataframe
@@ -14,6 +16,40 @@ logger = logging.getLogger(__name__)
 
 @lru_cache(maxsize=None)
 def _request_sirene(query, kind, number=1001):
+    return _fetch_sirene(query, kind, number)
+
+
+def _check_response(response):
+    response.raise_for_status()
+    if response.status_code != 200:
+        raise HTTPError("Unexpected SIRENE response", response=response)
+
+
+def _read_page(response, main_key, check_active):
+    page = response.json()
+    if check_active:
+        # After concatenation, a missing dateFin would look just like the
+        # explicit null marking a current period.
+        establishment = main_key == "etablissements"
+        entity = "Etablissement" if establishment else "UniteLegale"
+        for item in page[main_key]:
+            periods = item.get("periodes" + entity)
+            if not periods or any(
+                "dateFin" not in period
+                or "etatAdministratif" + entity not in period
+                for period in periods
+            ):
+                raise ValueError("SIRENE response lacks active period data")
+            if (
+                establishment
+                and "etatAdministratifUniteLegale"
+                not in item.get("uniteLegale", {})
+            ):
+                raise ValueError("SIRENE response lacks legal unit status")
+    return page
+
+
+def _fetch_sirene(query, kind, number, fields=None, check_active=False):
 
     if kind == "siren":
         main_key = "unitesLegales"
@@ -33,6 +69,9 @@ def _request_sirene(query, kind, number=1001):
 
     main_query = INSEE_api_sirene_siren + "/" + kind + query
 
+    if fields is not None:
+        main_query += "&champs=" + ",".join(fields)
+
     link = main_query + "&nombre={}".format(number_query)
 
     if number > number_query_limit:
@@ -47,13 +86,21 @@ def _request_sirene(query, kind, number=1001):
     list_dataframe = []
 
     request_status = request.status_code
+    if fields is not None and request_status != 404:
+        _check_response(request)
 
     if request_status == 200:
-        data_request = request.json()
+        data_request = _read_page(request, main_key, check_active)
+        if fields is not None and not data_request[main_key]:
+            return None
 
         data_request_1 = _make_dataframe(data_request, main_key, "1")
 
-        if "siret" in data_request_1.columns:
+        # A selection can omit both IDs or repeat the same SIREN for
+        # several establishments. Count entities before expanding periods.
+        if fields is not None:
+            df_nrows = len(data_request[main_key])
+        elif "siret" in data_request_1.columns:
             df_nrows = len(data_request_1.siret.unique())
         elif "siren" in data_request_1.columns:
             df_nrows = len(data_request_1.siren.unique())
@@ -77,9 +124,13 @@ def _request_sirene(query, kind, number=1001):
                 i_query += 1
                 query_number = "{}/{}".format(i_query, n_query_total)
 
+                page_size = number_query_limit
+                if fields is not None:
+                    page_size = min(page_size, number - df_nrows)
+                    following_cursor = quote(following_cursor, safe="")
                 new_query = (
                     main_query
-                    + "&nombre={}".format(number_query_limit)
+                    + "&nombre={}".format(page_size)
                     + "&curseur="
                     + following_cursor
                 )
@@ -91,9 +142,14 @@ def _request_sirene(query, kind, number=1001):
                     )
 
                 request_status = request_new.status_code
+                if fields is not None:
+                    # Do not cache a partial result if a later page fails.
+                    _check_response(request_new)
 
                 if request_status == 200:
-                    data_request_new = request_new.json()
+                    data_request_new = _read_page(
+                        request_new, main_key, check_active
+                    )
                     cursor = data_request_new["header"]["curseur"]
                     following_cursor = data_request_new["header"][
                         "curseurSuivant"
@@ -104,7 +160,9 @@ def _request_sirene(query, kind, number=1001):
                             data_request_new, main_key, query_number
                         )
 
-                        if "siret" in df.columns:
+                        if fields is not None:
+                            df_nrows += len(data_request_new[main_key])
+                        elif "siret" in df.columns:
                             df_nrows += len(df.siret.unique())
                         elif "siren" in df.columns:
                             df_nrows += len(df.siren.unique())
