@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Copyright : INSEE, 2021
 
-from functools import lru_cache
+from functools import lru_cache, wraps
 import itertools
 import logging
 import re
@@ -12,7 +12,8 @@ from unidecode import unidecode
 
 from pynsee.utils.save_df import save_df
 from ._clean_data import _clean_data
-from ._request_sirene import _request_sirene
+from ._fields import FIELD_GROUPS, normalize_fields
+from ._request_sirene import _fetch_sirene, _request_sirene
 from .sirenedataframe import SireneDataFrame
 
 
@@ -109,7 +110,21 @@ def safe_encode(field: str, val: str) -> str:
         return val
 
 
-@save_df(day_lapse_max=30, cls=SireneDataFrame)
+def _cache_search(func):
+    options = dict(day_lapse_max=30, cls=SireneDataFrame)
+    full = save_df(**options)(func)
+    selected = save_df(**options, invalidate_on_empty=True)(func)
+
+    @wraps(func)
+    def wrapper(*args, fields=None, **kwargs):
+        if fields is None:
+            return full(*args, **kwargs)
+        return selected(*args, fields=normalize_fields(fields), **kwargs)
+
+    return wrapper
+
+
+@_cache_search
 def search_sirene(
     variable,
     pattern,
@@ -124,6 +139,8 @@ def search_sirene(
     closed=False,
     update=False,
     silent=False,
+    *,
+    fields=None,
 ):
     """Get data about companies from criteria on variables
 
@@ -152,7 +169,24 @@ def search_sirene(
 
         silent (bool, optional): Set to True, to disable messages printed in log info
 
+        fields (str, list or tuple, optional): SIRENE fields to download.
+            Pass one name, a comma-separated string or a sequence of names.
+            The default downloads all fields. Include ``siren`` or ``siret``
+            explicitly if you need identifiers. Search criteria are unchanged.
+
     Notes:
+        Field selection uses the API's ``champs`` parameter on every page.
+        See the `SIRENE field selection guide <https://portail-api.insee.fr/catalog/api/2ba0e549-5587-3ef1-9082-99cd865de66f/doc?page=78d5325c-a849-4bac-9532-5ca8490bac51>`_.
+        A selection has its own cache entry. Use ``update=True`` to refresh it.
+        An empty refresh clears that entry. A failed request leaves it intact.
+        SIRENE expands field groups and rejects unknown names with HTTP 400.
+        With ``closed=False``, status fields are also requested to select
+        current active records. Extra filter columns are removed for individual
+        names. With ``closed=True``, historical fields include period dates.
+        Labels are added only for codes present in the response. Request
+        ``siret`` and address fields when using ``get_location()``.
+        A field missing from every record has no column. Missing status
+        or period keys raise a ValueError when filtering active records.
         This function may return personal data, please check and
         comply with the legal framework relating to personal data protection
 
@@ -161,6 +195,7 @@ def search_sirene(
         >>> from pynsee.sirene import search_sirene
         >>> from pynsee.sirene import get_dimension_list
         >>> #
+        >>> df = search_sirene("codePostalEtablissement", "75*", fields=["siret", "siren"])
         >>> # Get available column names, it is useful to design your query with search_sirene
         >>> sirene_dimension = get_dimension_list()
         >>> #
@@ -329,9 +364,32 @@ def search_sirene(
 
     query = "?q=" + string_query
 
-    data_final = _request_sirene(query=query, kind=kind, number=number)
+    if fields is None:
+        data_final = _request_sirene(query=query, kind=kind, number=number)
+    else:
+        required = []
+        if alive:
+            # Historical status also makes SIRENE include dateFin.
+            required.append("etatAdministratifUniteLegale")
+            if kind == "siret":
+                required.append("etatAdministratifEtablissement")
+        selected = tuple(dict.fromkeys([*fields, *required]))
+        # save_df caches selections. Avoid a second, unbounded cache that
+        # would also prevent update=True from refreshing the selected data.
+        data_final = _fetch_sirene(
+            query, kind, number, selected, check_active=alive
+        )
     if data_final is None:
         return SireneDataFrame()
+
+    if fields is not None:
+        activity = activity and any(
+            col in data_final
+            for col in (
+                "activitePrincipaleUniteLegale",
+                "activitePrincipaleEtablissement",
+            )
+        )
 
     df = _clean_data(
         data_final.copy(),
@@ -343,6 +401,9 @@ def search_sirene(
     )
 
     if df is not None:
+        if fields is not None and alive and FIELD_GROUPS.isdisjoint(fields):
+            helpers = {*required, "dateDebut", "dateFin"} - set(fields)
+            df = df.drop(columns=helpers, errors="ignore")
         df = df.reset_index(drop=True)
 
     _warning_search_sirene()

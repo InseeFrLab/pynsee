@@ -3,6 +3,7 @@ import functools
 import logging
 import os
 import warnings
+from pathlib import Path
 
 from typing import Optional, Type
 
@@ -37,6 +38,7 @@ def _warning_cached_data(file, mdate=None, day_lapse=None):
 def save_df(
     cls: Type[pd.DataFrame] = pd.DataFrame,
     day_lapse_max: Optional[int] = None,
+    invalidate_on_empty: bool = False,
 ):
     """
     Autosave object to reload from file unless it's empty.
@@ -54,6 +56,9 @@ def save_df(
         The maximum number of days to keep a file on disk before forcing a new
         download, whether or not update has been set to True. The default is
         None.
+    invalidate_on_empty : bool, optional
+        Discard a previous result if a refresh returns an empty dataframe.
+        By default an empty result leaves the cache unchanged.
 
     """
 
@@ -102,7 +107,12 @@ def save_df(
             if (not os.path.exists(file_name)) or update:
                 df = func(*args, **kwargs)
 
-                _save_dataframe(df, file_name, silent)
+                _save_dataframe(
+                    df,
+                    file_name,
+                    silent,
+                    invalidate_on_empty=invalidate_on_empty and update,
+                )
             else:
                 try:
                     try:
@@ -124,7 +134,12 @@ def save_df(
 
                     df = func(*args, **kwargs2)
 
-                    _save_dataframe(df, file_name, silent)
+                    _save_dataframe(
+                        df,
+                        file_name,
+                        silent,
+                        invalidate_on_empty=invalidate_on_empty,
+                    )
                 else:
                     if not silent:
                         mdate = insee_date_time_now - datetime.timedelta(
@@ -144,7 +159,13 @@ def save_df(
     return decorator
 
 
-def _save_dataframe(df: pd.DataFrame, file_name: str, silent: bool) -> None:
+def _save_dataframe(
+    df: pd.DataFrame,
+    file_name: str,
+    silent: bool,
+    *,
+    invalidate_on_empty: bool = False,
+) -> None:
     """
     Triggers the storage of a dataframe on disk.
 
@@ -156,12 +177,18 @@ def _save_dataframe(df: pd.DataFrame, file_name: str, silent: bool) -> None:
         Dataset's filename.
     silent : bool
         If silent, will not log the storage.
+    invalidate_on_empty : bool, optional
+        Remove the cached result if this refresh returned no rows.
 
     Returns
     -------
     None
 
     """
+    if invalidate_on_empty and df.empty:
+        Path(file_name).unlink(missing_ok=True)
+        return
+
     try:
         if not df.empty:
             df.to_parquet(file_name)

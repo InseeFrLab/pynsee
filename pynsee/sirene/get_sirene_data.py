@@ -12,6 +12,7 @@ from pynsee.utils.requests_session import PynseeAPISession
 from pynsee.utils._make_dataframe_from_dict import _make_dataframe_from_dict
 from pynsee.utils.HiddenPrints import HiddenPrints
 
+from ._fields import normalize_fields
 from .sirenedataframe import SireneDataFrame
 
 
@@ -26,17 +27,33 @@ def _warning_get_data():
     )
 
 
-def get_sirene_data(*id):
+def get_sirene_data(*id, fields=None):
     """Get data about one or several companies from siren or siret identifiers
 
+    Args:
+        *id: SIREN or SIRET identifiers, individually or in lists or Series.
+        fields (str, list or tuple, optional): Comma-separated SIRENE names
+            or a sequence of names to download using ``champs``. By default
+            all fields are returned. For mixed identifiers use names supported
+            by both endpoints. Include identifiers explicitly to keep them.
+
     Notes:
+        SIRENE expands field groups and includes period dates for historical
+        variables. A field absent from every response has no column. Unknown
+        names raise an HTTP error. With a selection, use nine or fourteen
+        digits. Invalid identifiers and those returning HTTP 404 are skipped.
+        If none are found, the function raises ValueError.
         This function may return personal data, please check and comply with the legal framework relating to personal data protection
 
     Examples:
         >>> from pynsee.sirene import get_sirene_data
         >>> df = get_sirene_data("552081317", "32227167700021")
+        >>> df = get_sirene_data("552081317", fields=["siren", "dateCreationUniteLegale"])
         >>> df = get_sirene_data(['32227167700021', '26930124800077'])
     """
+
+    if fields is not None:
+        fields = normalize_fields(fields)
 
     list_ids = []
 
@@ -53,14 +70,23 @@ def get_sirene_data(*id):
     list_data = []
 
     for sid in list_ids:
-        for kind in ["siret", "siren"]:
+        identifier = re.sub(r"\s+", "", str(sid))
+        kinds = ["siret", "siren"]
+        if fields is not None:
+            # A 400 may reject the selection. Do not retry on another endpoint.
+            if not re.fullmatch(r"[0-9]{9}([0-9]{5})?", identifier):
+                continue
+            kinds = ["siren" if len(identifier) == 9 else "siret"]
+        for kind in kinds:
             if kind == "siren":
                 main_key = "uniteLegale"
             elif kind == "siret":
                 main_key = "etablissement"
 
             INSEE_api_sirene = "https://api.insee.fr/api-sirene/3.11/" + kind
-            link = INSEE_api_sirene + "/" + re.sub(r"\s+", "", str(sid))
+            link = INSEE_api_sirene + "/" + identifier
+            if fields is not None:
+                link += "?champs=" + ",".join(fields)
 
             try:
                 with HiddenPrints():
@@ -71,6 +97,10 @@ def get_sirene_data(*id):
                             raise_if_not_ok=True,
                         )
 
+                    if fields is not None:
+                        if request.status_code == 404:
+                            continue
+                        request.raise_for_status()
                     data_request = request.json()
                 try:
                     data = data_request[main_key]
@@ -85,10 +115,11 @@ def get_sirene_data(*id):
 
                 data_final = _make_dataframe_from_dict(data)
             except RequestException as e:
-                if e.response.status_code == 401:
+                if fields is not None or e.response.status_code == 401:
                     raise
             except Exception:
-                pass
+                if fields is not None:
+                    raise
             else:
                 list_data.append(data_final)
                 break
