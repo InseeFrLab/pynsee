@@ -98,7 +98,7 @@ def get_area_list(
 
     data_all = pd.DataFrame(list_data)
 
-    data_all.rename(
+    return data_all.rename(
         columns={
             "code": "CODE",
             "uri": "URI",
@@ -108,8 +108,5 @@ def get_area_list(
             "typeArticle": "DETERMINER_TYPE",
             "intitule": "TITLE",
             "dateSuppression": "DATE_DELETION",
-        },
-        inplace=True,
+        }
     )
-
-    return data_all

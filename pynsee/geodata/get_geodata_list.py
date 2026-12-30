@@ -52,7 +52,7 @@ def get_geodata_list(update=False, silent=False) -> DataFrame:
         data_list = data_list.drop_duplicates().reset_index(drop=True)
 
         if "Name" in data_list.columns:
-            data_list.rename(columns={"Name": "Identifier"}, inplace=True)
+            data_list = data_list.rename(columns={"Name": "Identifier"})
 
         data_list["DataFormat"] = format
         data_list["ApiVersion"] = version
